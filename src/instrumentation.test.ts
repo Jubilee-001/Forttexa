@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Networks } from "@stellar/stellar-sdk";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { ensureDatabaseReadyMock } = vi.hoisted(() => ({
   ensureDatabaseReadyMock: vi.fn(),
@@ -30,6 +31,50 @@ describe("Next.js startup instrumentation", () => {
   it("does not connect to storage in a non-Node runtime", async () => {
     process.env.NEXT_RUNTIME = "edge";
     await register();
+    expect(ensureDatabaseReadyMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Next.js startup instrumentation — Stellar network passphrase", () => {
+  const PASSPHRASE_KEY = "STELLAR_NETWORK_PASSPHRASE";
+  let passphraseSnapshot: string | undefined;
+  let runtimeSnapshot: string | undefined;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    passphraseSnapshot = process.env[PASSPHRASE_KEY];
+    runtimeSnapshot = process.env.NEXT_RUNTIME;
+    process.env.NEXT_RUNTIME = "nodejs";
+  });
+
+  afterEach(() => {
+    if (passphraseSnapshot === undefined) {
+      delete process.env[PASSPHRASE_KEY];
+    } else {
+      process.env[PASSPHRASE_KEY] = passphraseSnapshot;
+    }
+    if (runtimeSnapshot === undefined) {
+      delete process.env.NEXT_RUNTIME;
+    } else {
+      process.env.NEXT_RUNTIME = runtimeSnapshot;
+    }
+  });
+
+  it("boots when the configured passphrase is valid", async () => {
+    process.env[PASSPHRASE_KEY] = Networks.PUBLIC;
+    await register();
+    expect(ensureDatabaseReadyMock).toHaveBeenCalledOnce();
+  });
+
+  it("fails startup before touching storage when the configured passphrase is invalid", async () => {
+    process.env[PASSPHRASE_KEY] = ` ${Networks.TESTNET} `;
+    await expect(register()).rejects.toThrow(PASSPHRASE_KEY);
+    expect(ensureDatabaseReadyMock).not.toHaveBeenCalled();
+  });
+
+  it("fails startup when the configured passphrase is empty", async () => {
+    process.env[PASSPHRASE_KEY] = "";
+    await expect(register()).rejects.toThrow(PASSPHRASE_KEY);
     expect(ensureDatabaseReadyMock).not.toHaveBeenCalled();
   });
 });
