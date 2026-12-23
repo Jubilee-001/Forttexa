@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   Sparkles,
@@ -96,6 +96,8 @@ export function DecisionConsole() {
   const [destination, setDestination] = useState(process.env.NEXT_PUBLIC_STELLAR_DESTINATION ?? "");
   const [executeAmount, setExecuteAmount] = useState("");
   const [decisionData, setDecisionData] = useState<DecisionApiResponse | null>(null);
+  const [evaluationError, setEvaluationError] = useState<string | null>(null);
+  const [evaluationId, setEvaluationId] = useState(0);
   const [authorizedAuditEntryId, setAuthorizedAuditEntryId] = useState<string | null>(null);
   const [paymentBuildAuthorization, setPaymentBuildAuthorization] = useState<string | null>(null);
   const [paymentQuoteExpiresAt, setPaymentQuoteExpiresAt] = useState<string | null>(null);
@@ -111,6 +113,11 @@ export function DecisionConsole() {
   const [generatedAction, setGeneratedAction] = useState<AgentAction | null>(null);
   const [generatingAction, setGeneratingAction] = useState(false);
   const [preparingXdr, setPreparingXdr] = useState(false);
+  const [signing, setSigning] = useState(false);
+  // Set synchronously before the first await so a second click that lands before
+  // React re-renders with `signing` still cannot open a competing wallet prompt.
+  const signingRef = useRef(false);
+  const evaluationInFlight = useRef(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [signError, setSignError] = useState<{ code: FreighterSignErrorCode; message: string } | null>(null);
 
@@ -127,7 +134,7 @@ export function DecisionConsole() {
     [selectedScenarioId]
   );
 
-  const writeDisabled = loading || preparingXdr || sessionLoading || !isOperator;
+  const writeDisabled = loading || signing || preparingXdr || sessionLoading || !isOperator;
   const canHumanApprove = decisionData?.result.decision === "REQUIRE_APPROVAL";
 
   const activeAction = generatedAction ?? selectedScenario?.action;
@@ -171,7 +178,7 @@ export function DecisionConsole() {
   }
 
   async function runDecision(approvedByHuman = false, actionOverride?: AgentAction) {
-    if (!ensureOperator()) return;
+    if (evaluationInFlight.current || !ensureOperator()) return;
     if (!selectedScenario && !actionOverride && !generatedAction) return;
 
     if (approvedByHuman && !canHumanApprove) {
@@ -179,6 +186,8 @@ export function DecisionConsole() {
       return;
     }
 
+    // Guard synchronously because a second click can precede the disabled render.
+    evaluationInFlight.current = true;
     setLoading(true);
     setMessage(null);
 
@@ -236,22 +245,29 @@ export function DecisionConsole() {
       const payload = (await response.json()) as DecisionApiResponse | { error: string };
       if (!response.ok || "error" in payload) {
         const err = "error" in payload ? payload.error : "Decision evaluation failed.";
+        setEvaluationError(err);
+        setEvaluationId((id) => id + 1);
         setMessage(err);
         pushToast("error", err);
         return;
       }
 
       resetPreparedXdr();
+      setEvaluationError(null);
       setDecisionData(payload);
+      setEvaluationId((id) => id + 1);
       setAuthorizedAuditEntryId(payload.auditEntry.id);
       setMessage("Decision recorded in audit trail.");
       pushToast("success", "Evaluation complete.");
       setStep(payload.result.decision === "REQUIRE_APPROVAL" ? 3 : payload.result.decision === "BLOCK" ? 2 : 4);
     } catch (error) {
       const err = error instanceof Error ? error.message : "Unexpected failure.";
+      setEvaluationError(err);
+      setEvaluationId((id) => id + 1);
       setMessage(err);
       pushToast("error", err);
     } finally {
+      evaluationInFlight.current = false;
       setLoading(false);
     }
   }
@@ -371,6 +387,11 @@ export function DecisionConsole() {
 
   async function signWithFreighter() {
     if (!ensureOperator() || !unsignedXdr) return;
+    // A signing request is already waiting on the wallet: reusing the open
+    // prompt instead of stacking a second one behind it.
+    if (signingRef.current) return;
+    signingRef.current = true;
+    setSigning(true);
     setLoading(true);
     setMessage(null);
     setSignError(null);
@@ -391,6 +412,9 @@ export function DecisionConsole() {
       setSignedXdrInput(result.signedXdr);
       await submitSignedXdr(result.signedXdr);
     } finally {
+      // Restores the action after success, failure, or wallet cancellation.
+      signingRef.current = false;
+      setSigning(false);
       setLoading(false);
     }
   }
@@ -595,7 +619,11 @@ export function DecisionConsole() {
               Run evaluation
             </Button>
 
-            <DecisionResultView result={decisionData?.result} />
+            <DecisionResultView
+              result={decisionData?.result}
+              evaluationId={evaluationId}
+              error={evaluationError}
+            />
 
             <div className="flex justify-between">
               <Button variant="ghost" onClick={() => setStep(1)} className="gap-2">
@@ -619,7 +647,11 @@ export function DecisionConsole() {
           <CardContent className="space-y-4">
             {decisionData ? (
               <>
-                <DecisionResultView result={decisionData.result} />
+                <DecisionResultView
+                  result={decisionData.result}
+                  evaluationId={evaluationId}
+                  error={evaluationError}
+                />
                 <Button onClick={() => runDecision(true)} disabled={writeDisabled || !canHumanApprove} className="w-full">
                   Approve & continue
                 </Button>
@@ -760,8 +792,8 @@ export function DecisionConsole() {
               </Button>
               {signError && unsignedXdr ? (
                 <Button onClick={signWithFreighter} disabled={writeDisabled} className="w-full gap-2 sm:w-auto">
-                  {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
-                  Retry sign
+                  {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <RefreshCcw aria-hidden="true" className="h-4 w-4" />}
+                  {signing ? "Waiting for Freighter..." : "Retry sign"}
                 </Button>
               ) : (
                 <Button
@@ -769,8 +801,8 @@ export function DecisionConsole() {
                   disabled={writeDisabled || (!signedXdrInput.trim() && !unsignedXdr)}
                   className="w-full gap-2 sm:w-auto"
                 >
-                  {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
-                  Sign & submit
+                  {signing || loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
+                  {signing ? "Waiting for Freighter..." : "Sign & submit"}
                 </Button>
               )}
             </div>
