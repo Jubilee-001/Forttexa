@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { withMemoByteLimit } from "@/lib/stellar/memo";
 import { parseXlmNumberToStroops } from "@/lib/stellar/stroops";
 import {
   isValidPaymentAmountNumber,
@@ -68,7 +69,19 @@ export const agentActionSchema = z.object(agentActionShape);
  * Strict variant of the action schema used for untrusted model output: unknown
  * keys are rejected instead of silently stripped.
  */
-const strictAgentActionSchema = z.strictObject(agentActionShape);
+export const strictAgentActionSchema = z.strictObject(agentActionShape);
+
+export const scenarioFixtureCaseSchema = z.strictObject({
+  id: z.string().min(1).max(120),
+  title: z.string().min(1).max(200),
+  description: z.string().min(1).max(2000),
+  action: strictAgentActionSchema,
+  expectedDecision: z.enum(["APPROVE", "WARN", "REQUIRE_APPROVAL", "BLOCK"]),
+});
+
+export const scenarioFixtureSchema = z.strictObject({
+  cases: z.array(scenarioFixtureCaseSchema).min(1).max(100),
+});
 
 export const stellarPublicKeySchema = z
   .string()
@@ -78,7 +91,7 @@ export const stellarPublicKeySchema = z
 
 const paymentQuoteInputSchema = z.object({
   destination: stellarPublicKeySchema,
-  memo: z.string().max(28).optional(),
+  memo: withMemoByteLimit(z.string()).optional(),
   network: z.enum(["testnet"]).default("testnet"),
   asset: z.enum(["native"]).default("native"),
 });
@@ -95,8 +108,7 @@ export const decisionRequestSchema = z
       Boolean(
         data.scenarioId ||
         data.action ||
-        data.paymentQuote ||
-        data.paymentQuoteInput,
+        data.paymentQuoteInput
       ),
     {
       message: "Either scenarioId, action, or paymentQuote must be provided.",
@@ -118,7 +130,7 @@ export const stellarBuildPaymentRequestSchema = z.object({
       "amountXLM must be a positive decimal string with up to 7 decimals",
     ),
   asset: z.enum(["native"]).default("native"),
-  memo: z.string().max(28).optional(),
+  memo: withMemoByteLimit(z.string()).optional(),
   network: z.enum(["testnet"]).default("testnet"),
   /**
    * Optional epoch-millisecond timestamp the client attaches to this
@@ -135,7 +147,7 @@ const decisionReceiptSchema = z.object({
     message: PAYMENT_AMOUNT_ERROR,
   }),
   asset: z.enum(["native"]).default("native"),
-  memo: z.string().min(1).max(28),
+  memo: withMemoByteLimit(z.string().min(1)),
   network: z.enum(["testnet"]).default("testnet"),
   receiptHash: z
     .string()
