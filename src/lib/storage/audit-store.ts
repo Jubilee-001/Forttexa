@@ -2,6 +2,8 @@ import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import type { AuditPagination } from "@/lib/audit/pagination";
+import type { AuditWindow } from "@/lib/audit/decision-summary";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
 import type { ContainedStorePath } from "@/lib/storage/paths";
@@ -203,17 +205,24 @@ export async function getAuditEntryById(userId: string, entryId: string) {
   return entries.find((entry) => entry.id === entryId);
 }
 
-export async function listAuditEntries(userId: string, filter?: AuditFilter) {
+export async function listAuditEntries(
+  userId: string,
+  filter?: AuditFilter,
+  pagination?: AuditPagination,
+) {
   const db = await runWithDatabase("listAuditEntries", async (pool) => {
-    const result = await pool.query<{ payload: AuditEntry }>(
-      `
+    const query = `
         SELECT payload
         FROM fortexa_audit_entries
         WHERE user_id = $1
         ORDER BY timestamp DESC, chain_sequence DESC
-      `,
-      [userId],
-    );
+      `;
+    const result = pagination && filter === undefined
+      ? await pool.query<{ payload: AuditEntry }>(
+          `${query} LIMIT $2 OFFSET $3`,
+          [userId, pagination.limit, pagination.offset],
+        )
+      : await pool.query<{ payload: AuditEntry }>(query, [userId]);
 
     return applyFilter(
       result.rows.map((row) => row.payload),
@@ -227,12 +236,34 @@ export async function listAuditEntries(userId: string, filter?: AuditFilter) {
 
   const store = await readStore();
   const entries = store.auditByUser[userId] ?? [];
-  return applyFilter(
+  const filtered = applyFilter(
     [...entries].sort((a, b) =>
       a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0,
     ),
     filter,
   );
+  return pagination
+    ? filtered.slice(pagination.offset, pagination.offset + pagination.limit)
+    : filtered;
+}
+
+/** Read only the signed-in user's entries in a validated, bounded UTC day window. */
+export async function listAuditEntriesInWindow(userId: string, window: AuditWindow): Promise<AuditEntry[]> {
+  const db = await runWithDatabase("listAuditEntriesInWindow", async (pool) => {
+    const result = await pool.query<{ payload: AuditEntry }>(
+      `SELECT payload FROM fortexa_audit_entries
+       WHERE user_id = $1 AND timestamp >= $2::timestamptz AND timestamp < $3::timestamptz
+       ORDER BY timestamp DESC, chain_sequence DESC`,
+      [userId, window.start, window.endExclusive],
+    );
+    return result.rows.map((row) => row.payload);
+  });
+  if (db.available) return db.value;
+
+  const store = await readStore();
+  return (store.auditByUser[userId] ?? [])
+    .filter((entry) => entry.timestamp >= window.start && entry.timestamp < window.endExclusive)
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
 export async function listAllAuditEntriesByUser(filter?: AuditFilter) {

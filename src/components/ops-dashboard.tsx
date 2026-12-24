@@ -5,7 +5,14 @@ import type { ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Database, HelpCircle, Shield, ShieldAlert, ShieldCheck, ShieldOff } from "lucide-react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
+import { MetricIntervalsTable } from "@/components/metric-intervals-table";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  INITIAL_METRIC_INTERVALS,
+  reduceMetricIntervals,
+  type MetricIntervalState,
+  type MetricObservation,
+} from "@/lib/observability/metric-intervals";
 import type { MetricsSnapshot, OpsCounters } from "@/lib/observability/metrics";
 
 type BlocklistHealth = {
@@ -44,7 +51,7 @@ type IntegrityResponse = {
   timestamp: string;
 };
 
-type MetricsResponse = MetricsSnapshot;
+type MetricsResponse = Omit<MetricsSnapshot, "timestamp"> & { timestamp?: string | null };
 
 type AuditExportResponse = {
   scope: "all";
@@ -151,11 +158,22 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(true);
-  const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
   const [integrityLoading, setIntegrityLoading] = useState(true);
+  const [metricIntervals, setMetricIntervals] = useState<MetricIntervalState>(INITIAL_METRIC_INTERVALS);
 
   useEffect(() => {
     let cancelled = false;
+    let latestPoll = 0;
+    let latestAppliedPoll = 0;
+
+    /** Polls can overlap when a response is slow; a late one must not rewrite history. */
+    function applyObservation(poll: number, observation: MetricObservation) {
+      if (cancelled || poll < latestAppliedPoll) {
+        return;
+      }
+      latestAppliedPoll = poll;
+      setMetricIntervals((current) => reduceMetricIntervals(current, observation));
+    }
 
     async function loadTxCount() {
       setTxLoading(true);
@@ -214,19 +232,37 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       }
     }
 
+    async function loadMetrics(): Promise<MetricsResponse> {
+      latestPoll += 1;
+      const poll = latestPoll;
+
+      try {
+        const metricsResponse = await fetch("/api/metrics", { cache: "no-store" });
+        if (!metricsResponse.ok) {
+          throw new Error("Failed to fetch ops telemetry.");
+        }
+
+        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
+        applyObservation(poll, { type: "sample", reading: metricsPayload, observedAtMs: Date.now() });
+        return metricsPayload;
+      } catch (metricsError) {
+        applyObservation(poll, { type: "missing", observedAtMs: Date.now() });
+        throw metricsError;
+      }
+    }
+
     async function loadCore() {
       try {
-        const [healthResponse, metricsResponse] = await Promise.all([
+        const [healthResponse, metricsPayload] = await Promise.all([
           fetch("/api/health", { cache: "no-store" }),
-          fetch("/api/metrics", { cache: "no-store" }),
+          loadMetrics(),
         ]);
 
-        if (!healthResponse.ok || !metricsResponse.ok) {
+        if (!healthResponse.ok) {
           throw new Error("Failed to fetch ops telemetry.");
         }
 
         const healthPayload = (await healthResponse.json()) as HealthResponse;
-        const metricsPayload = (await metricsResponse.json()) as MetricsResponse;
 
         if (cancelled) {
           return;
@@ -238,7 +274,7 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           const next = [
             ...current,
             {
-              label: formatShortTime(metricsPayload.timestamp),
+              label: metricsPayload.timestamp ? formatShortTime(metricsPayload.timestamp) : "Unavailable",
               requests: metricsPayload.totals.totalCount,
               errors: metricsPayload.totals.errorCount,
               errorRatePct: Number((metricsPayload.totals.errorRate * 100).toFixed(2)),
@@ -248,7 +284,6 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           return next.slice(-15);
         });
         setError(null);
-        setLastRefreshed(new Date().toISOString());
       } catch (loadError) {
         if (!cancelled) {
           setError(loadError instanceof Error ? loadError.message : "Ops data fetch failed.");
@@ -350,15 +385,13 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
             <div className="text-sm text-[hsl(var(--muted-foreground))]">
               {health?.timestamp ?? "-"}
             </div>
-            {lastRefreshed ? (
-              <div
-                className="text-xs text-[hsl(var(--muted-foreground))] opacity-70"
-                id="ops-last-refreshed"
-                data-testid="last-refreshed"
-              >
-                Last refreshed: {formatShortTime(lastRefreshed)}
-              </div>
-            ) : null}
+            <div
+              className="text-xs text-[hsl(var(--muted-foreground))] opacity-70"
+              id="ops-metrics-collected-at"
+              data-testid="metrics-collected-at"
+            >
+              Metrics collected: {metrics?.timestamp ? <time dateTime={metrics.timestamp}>{metrics.timestamp}</time> : "Unavailable"}
+            </div>
             {health?.dependencies ? (
               <div className="flex flex-wrap gap-2">
                 <DependencyBadge name="Storage" status={health.dependencies.storage} />
@@ -540,6 +573,8 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
           </CardContent>
         </Card>
       </section>
+
+      <MetricIntervalsTable intervals={metricIntervals.intervals} />
     </div>
   );
 }

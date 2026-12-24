@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 // Mock global.fetch
 const fetchMock = vi.fn();
@@ -91,9 +92,9 @@ async function flushPromises() {
 }
 
 type HealthState = { ok: boolean; timestamp: string; env: Record<string, boolean>; blocklist: Record<string, unknown> } | null;
-type MetricsState = { totals: { totalCount: number; errorCount: number; errorRate: number }; routes: unknown[] } | null;
+type MetricsState = { timestamp?: string | null; totals: { totalCount: number; errorCount: number; errorRate: number }; routes: unknown[] } | null;
 
-describe("OpsDashboard lastRefreshed feature", () => {
+describe("OpsDashboard metrics collection time", () => {
   beforeEach(() => {
     hookIndex = 0;
     states.length = 0;
@@ -119,7 +120,6 @@ describe("OpsDashboard lastRefreshed feature", () => {
   const getError = () => states[5] as string | null;
   const getLoading = () => states[6] as boolean;
   const getTxLoading = () => states[7] as boolean;
-  const getLastRefreshed = () => states[8] as string | null;
 
   function setupSuccessfulFetch() {
     fetchMock.mockImplementation((url: string) => {
@@ -177,16 +177,16 @@ describe("OpsDashboard lastRefreshed feature", () => {
     });
   }
 
-  it("should start with no timestamp before the first successful refresh", () => {
+  it("should start without a collection timestamp before the first refresh", () => {
     setupSuccessfulFetch();
 
     hookIndex = 0;
     OpsDashboard({});
 
-    expect(getLastRefreshed()).toBeNull();
+    expect(getMetrics()).toBeNull();
   });
 
-  it("should display the last refreshed timestamp after a successful refresh", async () => {
+  it("should use the timestamp provided by the metrics response", async () => {
     setupSuccessfulFetch();
 
     hookIndex = 0;
@@ -201,14 +201,14 @@ describe("OpsDashboard lastRefreshed feature", () => {
 
     expect(getLoading()).toBe(false);
     expect(getError()).toBeNull();
-    expect(getLastRefreshed()).toBe("2026-06-29T23:56:21.000Z");
+    expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
     expect(getHealth()).not.toBeNull();
     expect(getHealth()!.ok).toBe(true);
     expect(getMetrics()).not.toBeNull();
     expect(getMetrics()!.totals.totalCount).toBe(10);
   });
 
-  it("should update the last refreshed timestamp after another successful refresh", async () => {
+  it("should retain the server collection time across successful refreshes", async () => {
     setupSuccessfulFetch();
 
     hookIndex = 0;
@@ -218,7 +218,7 @@ describe("OpsDashboard lastRefreshed feature", () => {
     mockEffectCb!();
 
     await flushPromises();
-    expect(getLastRefreshed()).toBe("2026-06-29T23:56:21.000Z");
+    expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
 
     // Advance time and trigger interval refresh
     vi.setSystemTime(new Date("2026-06-29T23:56:30.000Z"));
@@ -229,11 +229,11 @@ describe("OpsDashboard lastRefreshed feature", () => {
 
     await flushPromises();
 
-    expect(getLastRefreshed()).toBe("2026-06-29T23:56:30.000Z");
+    expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
     expect(getError()).toBeNull();
   });
 
-  it("should not update the timestamp if a refresh fails", async () => {
+  it("should preserve the previous collection time if a refresh fails", async () => {
     setupSuccessfulFetch();
 
     hookIndex = 0;
@@ -243,7 +243,7 @@ describe("OpsDashboard lastRefreshed feature", () => {
     mockEffectCb!();
 
     await flushPromises();
-    expect(getLastRefreshed()).toBe("2026-06-29T23:56:21.000Z");
+    expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
 
     // Setup failed fetch for next refresh
     setupFailedFetch();
@@ -256,7 +256,7 @@ describe("OpsDashboard lastRefreshed feature", () => {
     await flushPromises();
 
     // Timestamp should remain unchanged
-    expect(getLastRefreshed()).toBe("2026-06-29T23:56:21.000Z");
+    expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
     expect(getError()).toBe("Failed to fetch ops telemetry.");
   });
 
@@ -277,5 +277,105 @@ describe("OpsDashboard lastRefreshed feature", () => {
     expect(getMetrics()!.totals.totalCount).toBe(10);
     expect(getTxCount()).toBe(1);
     expect(getTxLoading()).toBe(false);
+  });
+
+  describe("counter rates", () => {
+    const rateRows = () => {
+      hookIndex = 0;
+      const markup = renderToStaticMarkup(OpsDashboard({}));
+      const body = markup.slice(markup.indexOf("<tbody>"), markup.indexOf("</tbody>"));
+      return body
+        .split("<tr")
+        .slice(1)
+        .map((row) => [...row.matchAll(/<td[^>]*>([^<]*)<\/td>/g)].map((cell) => cell[1]));
+    };
+
+    /** One poll: `allow` is the counter value, null is a failed metrics request. */
+    async function poll(seconds: number, allow: number | null, healthOk = true) {
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.includes("/api/metrics")) {
+          return {
+            ok: allow !== null,
+            json: async () => ({
+              timestamp: new Date(Date.parse("2026-06-29T23:56:21.000Z") + seconds * 1000).toISOString(),
+              totals: { totalCount: 1, errorCount: 0, errorRate: 0 },
+              counters: { allow, deny: 0, rateLimit: 0, submitFailures: 0 },
+              routes: [],
+            }),
+          };
+        }
+        if (url.includes("/api/health")) {
+          return { ok: healthOk, json: async () => ({ ok: true, blocklist: { configured: false } }) };
+        }
+        return { ok: false };
+      });
+
+      if (mockIntervals.length === 0) mockEffectCb!();
+      else mockIntervals[0].fn();
+      await flushPromises();
+    }
+
+    it("shows rates, a restart, an outage and the recovery, newest first", async () => {
+      OpsDashboard({});
+      await poll(0, 10);
+      await poll(10, 30);
+      await poll(18, 4);
+      await poll(26, null);
+      await poll(34, 8);
+      await poll(44, 13);
+
+      expect(rateRows()).toEqual([
+        ["10.0 s", "0.50", "0.00", "0.00"],
+        ["-", "New baseline", "New baseline", "New baseline"],
+        ["1 missed poll", "No data", "No data", "No data"],
+        ["8.0 s", "Counter reset", "0.00", "0.00"],
+        ["10.0 s", "2.00", "0.00", "0.00"],
+        ["-", "New baseline", "New baseline", "New baseline"],
+      ]);
+    });
+
+    it("keeps metrics intervals when only the health check fails", async () => {
+      OpsDashboard({});
+      await poll(0, 0);
+      await poll(10, 5, false);
+
+      expect(getError()).toBe("Failed to fetch ops telemetry.");
+      expect(rateRows()[0]).toEqual(["10.0 s", "0.50", "0.00", "0.00"]);
+    });
+
+    it("keeps at most fifteen rows on a long-running dashboard", async () => {
+      OpsDashboard({});
+      for (let index = 0; index < 20; index += 1) await poll(index * 8, index);
+
+      expect(rateRows()).toHaveLength(15);
+    });
+
+    it("ignores a slow response that arrives after a newer one", async () => {
+      OpsDashboard({});
+      await poll(0, 0);
+
+      let release: (value: unknown) => void = () => undefined;
+      const slow = new Promise((resolve) => (release = resolve));
+      fetchMock.mockImplementation((url: string) => (url.includes("/api/metrics") ? slow : Promise.reject(new Error("x"))));
+      mockIntervals[0].fn();
+      await poll(20, 10);
+      const rows = rateRows();
+
+      release({ ok: true, json: async () => ({ timestamp: "2026-06-29T23:56:31.000Z", counters: { allow: 5 } }) });
+      await flushPromises();
+
+      expect(rateRows()).toEqual(rows);
+    });
+
+    it("labels the table for assistive technology", async () => {
+      OpsDashboard({});
+      await poll(0, 1);
+      hookIndex = 0;
+      const markup = renderToStaticMarkup(OpsDashboard({}));
+
+      expect(markup).toContain("<caption");
+      expect(markup.match(/<th scope="col"/g)).toHaveLength(5);
+      expect(markup).toMatch(/<th scope="row"[^>]*><time dateTime="2026-06-29T23:56:21.000Z">23:56:21 UTC<\/time>/i);
+    });
   });
 });

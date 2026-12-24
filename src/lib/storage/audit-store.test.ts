@@ -9,7 +9,10 @@ vi.hoisted(() => {
 });
 
 const { runWithDatabaseMock } = vi.hoisted(() => ({
-  runWithDatabaseMock: vi.fn(async () => ({ available: false as const })),
+  runWithDatabaseMock: vi.fn(async (_name: string, _action: (pool: never) => Promise<unknown>): Promise<{
+    available: boolean;
+    value?: unknown;
+  }> => ({ available: false })),
 }));
 
 vi.mock("@/lib/storage/db", () => ({
@@ -18,7 +21,8 @@ vi.mock("@/lib/storage/db", () => ({
 }));
 
 import { computeEntryHash, GENESIS_HASH, verifyHashChain } from "@/lib/audit/hash-chain";
-import { appendAuditEntry, listAuditEntries } from "@/lib/storage/audit-store";
+import { appendAuditEntry, listAuditEntries, listAuditEntriesInWindow } from "@/lib/storage/audit-store";
+import { parseAuditWindow, summarizeDecisions } from "@/lib/audit/decision-summary";
 import type { AuditEntry } from "@/lib/types/domain";
 
 const storePath = join(process.env.FORTEXA_STORE_DIR!, "audit.json");
@@ -73,6 +77,60 @@ describe("audit-store append serialization", () => {
     }
     expect(ascending.at(-1)?.entryHash).toBe(
       computeEntryHash({ ...ascending.at(-1)!, previousHash: ascending.at(-1)!.previousHash! }),
+    );
+  });
+
+  it("returns the requested page from the file-backed store", async () => {
+    await appendAuditEntry(USER_ID, makeEntry("oldest", "2026-01-01T00:00:00.000Z"));
+    await appendAuditEntry(USER_ID, makeEntry("middle", "2026-01-02T00:00:00.000Z"));
+    await appendAuditEntry(USER_ID, makeEntry("newest", "2026-01-03T00:00:00.000Z"));
+
+    const page = await listAuditEntries(USER_ID, undefined, { limit: 1, offset: 1 });
+
+    expect(page.map((entry) => entry.id)).toEqual(["middle"]);
+  });
+
+  it("reads only one user's bounded UTC window in file and database modes", async () => {
+    const first = makeEntry("before", "2026-04-01T23:59:59.999Z");
+    const second = makeEntry("inside", "2026-04-02T00:00:00.000Z");
+    const other = makeEntry("other-user", "2026-04-02T12:00:00.000Z");
+    await appendAuditEntry(USER_ID, first);
+    await appendAuditEntry(USER_ID, second);
+    await appendAuditEntry("different-user", other);
+    const window = parseAuditWindow("2026-04-02", "2026-04-03")!;
+
+    const fileRows = await listAuditEntriesInWindow(USER_ID, window);
+    expect(fileRows.map((entry) => entry.id)).toEqual(["inside"]);
+    expect(summarizeDecisions(fileRows, window).find((row) => row.day === "2026-04-03" && row.kind === "api_payment")?.counts.APPROVE).toBe(0);
+
+    const query = vi.fn(async (_sql: string, values: unknown[]) => ({
+      rows: values[0] === USER_ID ? [{ payload: second }] : [],
+    }));
+    runWithDatabaseMock.mockImplementationOnce(async (_name, action) => ({
+      available: true as const,
+      value: await action({ query } as never),
+    }));
+    const dbRows = await listAuditEntriesInWindow(USER_ID, window);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining("WHERE user_id = $1 AND timestamp >= $2::timestamptz AND timestamp < $3::timestamptz"),
+      [USER_ID, window.start, window.endExclusive],
+    );
+    expect(summarizeDecisions(dbRows, window)).toEqual(summarizeDecisions(fileRows, window));
+  });
+
+  it("bounds database reads with SQL limit and offset", async () => {
+    const query = vi.fn(async () => ({ rows: [] }));
+    const pool = { query };
+    runWithDatabaseMock.mockImplementationOnce(async (_name, action) => ({
+      available: true as const,
+      value: await action(pool as never),
+    }));
+
+    await listAuditEntries(USER_ID, undefined, { limit: 26, offset: 75 });
+
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining("LIMIT $2 OFFSET $3"),
+      [USER_ID, 26, 75],
     );
   });
 
