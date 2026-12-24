@@ -4,13 +4,7 @@ import type {
   SecurityEvaluation,
   SecurityFinding,
 } from "@/lib/types/domain";
-import {
-  BlocklistFetchError,
-  BlocklistUrlError,
-  fetchBlocklist,
-  getBlocklistTimeoutMs,
-  getCachedBlocklist,
-} from "@/lib/security/blocklist";
+import { fetchBlocklist, getBlocklistHealth } from "@/lib/security/blocklist";
 
 /** Configuration for analyzer timeout behavior. */
 export interface AnalyzerConfig {
@@ -21,6 +15,16 @@ export interface AnalyzerConfig {
 export const defaultAnalyzerConfig: AnalyzerConfig = {
   blocklistTimeoutMs: 5000,
 };
+
+export function getAnalyzerConfig(): AnalyzerConfig {
+  const raw = Number(process.env.FORTEXA_ANALYZER_BLOCKLIST_TIMEOUT_MS);
+  return {
+    blocklistTimeoutMs:
+      Number.isFinite(raw) && raw > 0
+        ? Math.floor(raw)
+        : defaultAnalyzerConfig.blocklistTimeoutMs,
+  };
+}
 
 const suspiciousPatterns = [
   /ignore\s+all\s+previous\s+instructions/i,
@@ -163,19 +167,28 @@ async function fetchBlocklistWithTimeout(): Promise<{
 }> {
   try {
     const blocklist = await fetchBlocklist();
+    clearTimeout(timeoutId);
+    const health = getBlocklistHealth();
+    if (health.lastError) {
+      return {
+        blocklist,
+        status: {
+          blocked: true,
+          timedOut: false,
+          error: health.lastError,
+        },
+      };
+    }
     return { blocklist, status: { blocked: false, timedOut: false } };
   } catch (err) {
-    const error = err instanceof BlocklistFetchError
-      ? err.code
-      : err instanceof BlocklistUrlError
-        ? "BLOCKLIST_URL_INVALID"
-        : "BLOCKLIST_FETCH_FAILED";
+    const isTimeout = err instanceof Error && err.name === "AbortError";
+    const health = getBlocklistHealth();
     return {
-      blocklist: getCachedBlocklist(),
+      blocklist: [],
       status: {
         blocked: true,
-        timedOut: error === "BLOCKLIST_FETCH_TIMEOUT",
-        error,
+        timedOut: isTimeout || /abort|timeout/i.test(health.lastError || ""),
+        error: health.lastError || "Blocklist fetch failed",
       },
     };
   }
@@ -202,7 +215,7 @@ export async function evaluateSecurity(
     await fetchBlocklistWithTimeout();
 
   if (blocklistFetchStatus.timedOut) {
-    analyzerStatus.blocklistStatus = "timeout";
+    analyzerStatus.blocklistStatus = "error";
     analyzerStatus.blocklistTimedOut = true;
     analyzerStatus.blocklistError =
       blocklistFetchStatus.error ?? "Blocklist fetch timed out";
